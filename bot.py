@@ -4,25 +4,22 @@ import asyncio
 import feedparser
 import html
 import re
-from datetime import datetime
 from typing import List, Dict
-from telegram import Bot, Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, ContextTypes, CallbackQueryHandler
+from datetime import datetime
 import pytz
 
 # ==================== CONFIGURATION ====================
 TOKEN = os.environ.get("BOT_TOKEN")
-PORT = int(os.environ.get("PORT", 8080))
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL")  # Railway provides this automatically
 
-# Validate token
 if not TOKEN:
     logging.error("❌ BOT_TOKEN environment variable is not set!")
     exit(1)
 
 PORTUGAL_TZ = pytz.timezone('Europe/Lisbon')
 
-# Portuguese News RSS Feeds (No API keys required)
+# Portuguese News RSS Feeds
 RSS_FEEDS = {
     "dn": {
         "url": "https://www.dn.pt/rss/ultimas/",
@@ -60,7 +57,7 @@ logger = logging.getLogger(__name__)
 
 # ==================== DATA STORAGE ====================
 sent_entries: Dict[str, List[str]] = {}
-subscribed_chats: List[int] = []  # Store chat IDs for auto-news
+subscribed_chats: List[int] = []
 
 # ==================== NEWS FETCHER ====================
 def fetch_news(feed_key: str) -> List[Dict]:
@@ -145,7 +142,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Send a welcome message when /start is issued"""
     chat_id = update.effective_chat.id
     
-    # Subscribe user to auto-news
+    # Auto-subscribe users when they start
     if chat_id not in subscribed_chats:
         subscribed_chats.append(chat_id)
         logger.info(f"New subscriber: {chat_id}")
@@ -340,61 +337,41 @@ async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Log errors caused by updates"""
     logger.error(f"Update {update} caused error {context.error}")
 
-# ==================== WEBHOOK HANDLER ====================
-async def webhook(request):
-    """Handle webhook requests from Telegram"""
-    from telegram import Update as TelegramUpdate
-    from telegram.ext import Application
-    
-    # Parse the incoming request
-    if request.method == "POST":
-        try:
-            data = await request.json()
-            update = TelegramUpdate.de_json(data, bot_application.bot)
-            await bot_application.process_update(update)
-            return {"status": "ok"}
-        except Exception as e:
-            logger.error(f"Webhook error: {e}")
-            return {"status": "error", "message": str(e)}
-    
-    return {"status": "ok"}
-
 # ==================== HEALTH CHECK ====================
 async def health_check():
-    """Simple health check endpoint"""
+    """Simple health check"""
     return {"status": "healthy", "subscribers": len(subscribed_chats)}
 
 # ==================== MAIN ====================
 async def main():
     """Start the bot"""
-    global bot_application
-    
     logger.info("🚀 Starting PT_DN_NewsBot...")
+    logger.info(f"📰 {len(RSS_FEEDS)} news sources configured")
     
-    # Create application
-    bot_application = Application.builder().token(TOKEN).build()
+    # Create application with job queue
+    application = (
+        Application.builder()
+        .token(TOKEN)
+        .build()
+    )
     
     # Add command handlers
-    bot_application.add_handler(CommandHandler("start", start))
-    bot_application.add_handler(CommandHandler("ajuda", help_command))
-    bot_application.add_handler(CommandHandler("help", help_command))
-    bot_application.add_handler(CommandHandler("noticias", get_news_command))
-    bot_application.add_handler(CommandHandler("news", get_news_command))
-    bot_application.add_handler(CommandHandler("subscribe", subscribe))
-    bot_application.add_handler(CommandHandler("unsubscribe", unsubscribe))
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("ajuda", help_command))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("noticias", get_news_command))
+    application.add_handler(CommandHandler("news", get_news_command))
+    application.add_handler(CommandHandler("subscribe", subscribe))
+    application.add_handler(CommandHandler("unsubscribe", unsubscribe))
     
     # Add callback handler for inline buttons
-    bot_application.add_handler(CallbackQueryHandler(button_callback))
+    application.add_handler(CallbackQueryHandler(button_callback))
     
     # Add error handler
-    bot_application.add_error_handler(error_handler)
-    
-    # Initialize
-    await bot_application.initialize()
-    await bot_application.start()
+    application.add_error_handler(error_handler)
     
     # Setup job queue for auto-news
-    job_queue = bot_application.job_queue
+    job_queue = application.job_queue
     if job_queue:
         # Run every 30 minutes, first run after 10 seconds
         job_queue.run_repeating(
@@ -403,38 +380,29 @@ async def main():
             first=10  # Start after 10 seconds
         )
         logger.info("⏰ Auto-news job scheduled (every 30 minutes)")
-    
-    # Use webhook mode on Railway
-    if WEBHOOK_URL:
-        # Webhook mode for production
-        webhook_path = f"/{TOKEN}"
-        full_webhook_url = f"{WEBHOOK_URL}{webhook_path}"
-        
-        await bot_application.bot.set_webhook(url=full_webhook_url)
-        logger.info(f"✅ Webhook set to: {full_webhook_url}")
-        
-        # Start web server
-        from aiohttp import web
-        
-        app = web.Application()
-        app.router.add_post(webhook_path, webhook)
-        app.router.add_get("/health", health_check)
-        
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
-        await site.start()
-        
-        logger.info(f"🌐 Webhook server running on port {PORT}")
-        logger.info(f"✅ Bot is ready with {len(subscribed_chats)} subscribers")
-        
-        # Keep the server running
-        await asyncio.Event().wait()
     else:
-        # Polling mode for local development
-        await bot_application.updater.start_polling()
-        logger.info("✅ Bot started in polling mode")
-        await asyncio.Event().wait()
+        logger.warning("⚠️ JobQueue not available - auto-news disabled")
+    
+    # Start the bot using polling
+    await application.initialize()
+    
+    # Remove any existing webhook
+    await application.bot.delete_webhook(drop_pending_updates=True)
+    logger.info("✅ Webhook removed, using polling mode")
+    
+    # Start polling
+    await application.start()
+    await application.updater.start_polling()
+    
+    logger.info("✅ Bot started successfully!")
+    logger.info(f"📊 Subscribers: {len(subscribed_chats)}")
+    logger.info("🤖 Bot is ready to receive messages")
+    
+    # Keep the bot running
+    while True:
+        await asyncio.sleep(3600)
+        # Log status every hour
+        logger.info(f"📊 Status: {len(subscribed_chats)} subscribers, {len(sent_entries)} feed entries cached")
 
 # ==================== ENTRY POINT ====================
 if __name__ == "__main__":
@@ -444,4 +412,6 @@ if __name__ == "__main__":
         logger.info("Bot stopped by user")
     except Exception as e:
         logger.error(f"Fatal error: {e}")
+        import traceback
+        traceback.print_exc()
         exit(1)
